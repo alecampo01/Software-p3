@@ -1,9 +1,15 @@
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 import docx
+import os
 
-app = Flask(__name__)
+app = Flask(__name__, static_folder='.', static_url_path='')
 CORS(app)
+
+@app.route('/')
+def index():
+    return send_from_directory('.', 'dashboard.html')
+
 
 BRAILLE_MAP = {
     'a': '⠁', 'b': '⠃', 'c': '⠉', 'd': '⠙', 'e': '⠑', 'f': '⠋', 'g': '⠛', 'h': '⠓', 
@@ -12,64 +18,94 @@ BRAILLE_MAP = {
     'x': '⠭', 'y': '⠽', 'z': '⠵', ' ': ' ', 'á': '⠷', 'é': '⠮', 'í': '⠌', 'ó': '⠹', 'ú': '⠾'
 }
 
-def traducir_a_braille(texto):
-    return "".join(BRAILLE_MAP.get(c.lower(), c) for c in texto)
+import textwrap
+
+def traducir_a_braille(texto, max_caracteres=28):
+    lineas_formateadas = []
+    
+    # Respetamos los saltos de línea que ya traiga el texto original
+    for parrafo in texto.splitlines():
+        if parrafo.strip() == "":
+            lineas_formateadas.append("")
+        else:
+            # Divide el párrafo en bloques de máximo 28 caracteres
+            envueltas = textwrap.wrap(
+                parrafo,
+                width=max_caracteres,
+                break_long_words=True,
+                drop_whitespace=True
+            )
+            lineas_formateadas.extend(envueltas)
+            
+    texto_limitado = "\n".join(lineas_formateadas)
+    return "".join(BRAILLE_MAP.get(c.lower(), c) for c in texto_limitado)
 
 def generar_gcode(texto_braille):
     gcode = [
         "G21 ; Unidades en milimetros",
         "G90 ; Posicionamiento absoluto",
-        "G0 Z2.0 ; Levantar herramienta (Z seguro)"
+        "G92 X0 Y0 ; Establecer punto actual como inicio (Linea 1, Fila 1)"
     ]
 
     dot_dist_x = 2.5
-    dot_dist_y = 2.5
+    dot_dist_y_1 = 2.5  # Salto de Fila 1 (Superior) a Fila 2 (Medio)
+    dot_dist_y_2 = 2.5  # Salto de Fila 2 (Medio) a Fila 3 (Inferior)
     cell_dist_x = 6.0
-    line_dist_y = 10.0
-    z_safe = 2.0
-    z_punch = -0.6   
-    feed_rate = 150  
+    line_dist_y = 7.5
 
-    dot_offsets = [
-        (0, 0),                   
-        (0, -dot_dist_y),         
-        (0, -2 * dot_dist_y),     
-        (dot_dist_x, 0),          
-        (dot_dist_x, -dot_dist_y),
-        (dot_dist_x, -2 * dot_dist_y) 
-    ]
-
-    current_x = 0.0
+    # Iniciamos en Y = 0.0 (el origen G92) y bajamos hacia -Y
     current_y = 0.0
 
-    for char in texto_braille:
-        if char == ' ':
-            current_x += cell_dist_x
-            continue
-        elif char == '\n':
-            current_x = 0.0
-            current_y -= line_dist_y
-            continue
+    lineas = [l.rstrip('\r') for l in texto_braille.split('\n') if l.strip()]
 
-        if 0x2800 <= ord(char) <= 0x28FF:
-            val = ord(char) - 0x2800
-            
-            for i in range(6):
-                if (val & (1 << i)): 
-                    x = current_x + dot_offsets[i][0]
-                    y = current_y + dot_offsets[i][1]
-                    
-                    gcode.append(f"G0 X{x:.1f} Y{y:.1f} ; Mover sobre punto")
-                    gcode.append(f"G1 Z{z_punch} F{feed_rate} ; Bajar punzon")
-                    gcode.append(f"G0 Z{z_safe} ; Levantar punzon")
-            
-            current_x += cell_dist_x
+    # Pre-tensado anti-backlash en Y: subir 2mm por encima de Y=0.0 para que
+    # la primera pasada también entre bajando (-Y), igual que las filas 2 y 3.
+    if lineas:
+        y_overshoot = 2.0
+        gcode.append(f"G0 Y{current_y + y_overshoot:.1f} ; Anti-backlash Y (aproximacion desde arriba)")
 
-    gcode.append("G0 X0 Y0 Z2.0 ; Volver al inicio")
+    # Pasadas bidireccionales (serpentina) bajando en Y (-Y):
+    # (comentario, bit_izq, bit_der, invertir_x, salto_y)
+    filas = [
+        ("; --- Pasada 1: Fila Superior (Puntos 1 y 4, izq -> der) ---", 0, 3, False, -dot_dist_y_1),
+        ("; --- Pasada 2: Fila del Medio (Puntos 2 y 5, der -> izq) ---", 1, 4, True,  -dot_dist_y_2),
+        ("; --- Pasada 3: Fila Inferior (Puntos 3 y 6, izq -> der) ---", 2, 5, False, 0.0),
+    ]
+
+    for num_linea, linea in enumerate(lineas):
+        gcode.append(f"\n; === LINEA DE TEXTO {num_linea + 1} ===")
+
+        for comentario, bit_izq, bit_der, invertir_x, salto_y in filas:
+            gcode.append(comentario)
+
+            puntos_x = []
+            cell_x = 0.0
+            for char in linea:
+                if 0x2800 <= ord(char) <= 0x28FF:
+                    val = ord(char) - 0x2800
+                    if val & (1 << bit_izq):
+                        puntos_x.append(cell_x)
+                    if val & (1 << bit_der):
+                        puntos_x.append(cell_x + dot_dist_x)
+                cell_x += cell_dist_x
+
+            # Ordenar X ascendente (izq->der) o descendente (der->izq) para recorrido serpentina
+            for px in sorted(puntos_x, reverse=invertir_x):
+                gcode.append(f"G0 X{px:.1f} Y{current_y:.1f}")
+                gcode.append("G0 Z-1.0")
+
+            current_y += salto_y
+
+        # Transición a la siguiente línea de texto: bajar Y y retornar X a 0.0
+        current_y -= line_dist_y
+        if num_linea < len(lineas) - 1:
+            gcode.append(f"G0 X0.0 Y{current_y:.1f} ; Retorno al margen izquierdo para siguiente linea")
+
+    gcode.append("\nG0 X0.0 Y0.0 ; Retornar cabezal al punto de inicio")
     gcode.append("M30 ; Fin del programa")
-    
-    return "\n".join(gcode)
 
+    return "\n".join(gcode)
+    
 @app.route('/traducir', methods=['POST'])
 def traducir():
     texto = ""
@@ -92,4 +128,4 @@ def traducir():
     })
     
 if __name__ == '__main__':
-    app.run(port=5000, debug=True)
+    app.run(port=5000, debug=False)

@@ -3,8 +3,13 @@ let reader;
 let writer;
 let outputStream;
 let inputStream;
+let readableStreamClosed;
+let writableStreamClosed;
+let readLoopPromise;
 let keepReading = true;
 let isConnected = false;
+let isSlaveConnected = null; // null = unknown/checking, true = connected, false = disconnected
+let isDisconnecting = false;
 
 // Job state
 let gcodeLines = [];
@@ -16,6 +21,8 @@ let isWaitingForOk = false;
 const btnConnect = document.getElementById('btnConnect');
 const statusIndicator = document.getElementById('statusIndicator');
 const statusText = document.getElementById('statusText');
+const slaveStatusIndicator = document.getElementById('slaveStatusIndicator');
+const slaveStatusText = document.getElementById('slaveStatusText');
 const btnStartJob = document.getElementById('btnStartJob');
 const gcodePreview = document.getElementById('gcodePreview');
 
@@ -37,12 +44,24 @@ const standardJogBtns = document.querySelectorAll('.jog-btn:not(.angle-jog-btn)'
 // --- Serial Connection ---
 
 btnConnect.addEventListener('click', async () => {
-    if (isConnected) {
-        await disconnect();
-    } else {
-        await connect();
+    btnConnect.disabled = true;
+    try {
+        if (isConnected) {
+            await disconnect();
+        } else {
+            await connect();
+        }
+    } finally {
+        btnConnect.disabled = false;
     }
 });
+
+function handlePortDisconnect() {
+    if (isConnected && !isDisconnecting) {
+        logToTerminal("Device disconnected", "warning");
+        disconnect();
+    }
+}
 
 async function connect() {
     try {
@@ -53,47 +72,101 @@ async function connect() {
 
         port = await navigator.serial.requestPort();
         await port.open({ baudRate: 115200 }); // Common baud rate for ESP32/GRBL
+        port.addEventListener('disconnect', handlePortDisconnect);
 
         // Setup stream decoding/encoding
         const textDecoder = new TextDecoderStream();
-        const readableStreamClosed = port.readable.pipeTo(textDecoder.writable);
+        readableStreamClosed = port.readable.pipeTo(textDecoder.writable);
         inputStream = textDecoder.readable;
         reader = inputStream.getReader();
 
         const textEncoder = new TextEncoderStream();
-        const writableStreamClosed = textEncoder.readable.pipeTo(port.writable);
+        writableStreamClosed = textEncoder.readable.pipeTo(port.writable);
         outputStream = textEncoder.writable;
         writer = outputStream.getWriter();
 
         isConnected = true;
         updateConnectionUI(true);
-        logToTerminal("Connected to Machine", "success");
-        
+        isSlaveConnected = null;
+        updateSlaveConnectionUI('checking');
+        logToTerminal("Connected to Master ESP32", "success");
+
         keepReading = true;
-        readLoop();
+        readLoopPromise = readLoop();
     } catch (e) {
         logToTerminal(`Connection Error: ${e.message}`, "error");
+        if (port) {
+            await disconnect();
+        }
     }
 }
 
 async function disconnect() {
+    if (isDisconnecting) return;
+    isDisconnecting = true;
     keepReading = false;
-    
-    if (reader) {
-        await reader.cancel();
-        reader.releaseLock();
-    }
-    if (writer) {
-        await writer.close();
-        writer.releaseLock();
-    }
-    if (port) {
-        await port.close();
+
+    if (isJobRunning) {
+        stopJob();
     }
 
-    isConnected = false;
-    updateConnectionUI(false);
-    logToTerminal("Disconnected", "warning");
+    try {
+        if (port) {
+            port.removeEventListener('disconnect', handlePortDisconnect);
+        }
+
+        if (reader) {
+            try {
+                await reader.cancel();
+            } catch (e) {
+                // Ignore cancel errors if stream already closed
+            }
+        }
+        if (readLoopPromise) {
+            await readLoopPromise.catch(() => { });
+            readLoopPromise = null;
+        }
+        if (readableStreamClosed) {
+            await readableStreamClosed.catch(() => { });
+            readableStreamClosed = null;
+        }
+
+        if (writer) {
+            try {
+                await writer.close();
+            } catch (e) {
+                try {
+                    await writer.abort();
+                } catch (_) { }
+            }
+            try {
+                writer.releaseLock();
+            } catch (e) { }
+            writer = null;
+        }
+        if (writableStreamClosed) {
+            await writableStreamClosed.catch(() => { });
+            writableStreamClosed = null;
+        }
+
+        if (port) {
+            try {
+                await port.close();
+            } catch (e) {
+                logToTerminal(`Port close warning: ${e.message}`, "warning");
+            }
+            port = null;
+        }
+    } finally {
+        inputStream = null;
+        outputStream = null;
+        isConnected = false;
+        isSlaveConnected = null;
+        isDisconnecting = false;
+        updateConnectionUI(false);
+        updateSlaveConnectionUI('disconnected');
+        logToTerminal("Disconnected", "warning");
+    }
 }
 
 function updateConnectionUI(connected) {
@@ -112,30 +185,71 @@ function updateConnectionUI(connected) {
     }
 }
 
+function updateSlaveConnectionUI(state) {
+    if (state === 'connected') {
+        slaveStatusIndicator.className = 'indicator connected';
+        slaveStatusText.textContent = 'Connected';
+    } else if (state === 'checking') {
+        slaveStatusIndicator.className = 'indicator checking';
+        slaveStatusText.textContent = 'Checking...';
+    } else {
+        slaveStatusIndicator.className = 'indicator disconnected';
+        slaveStatusText.textContent = 'Disconnected';
+    }
+}
+
+function handleSlaveStatusUpdate(connected) {
+    if (isSlaveConnected !== connected) {
+        isSlaveConnected = connected;
+        updateSlaveConnectionUI(connected ? 'connected' : 'disconnected');
+        logToTerminal(
+            connected ? "Slave ESP32: Connected" : "Slave ESP32: Disconnected",
+            connected ? "success" : "warning"
+        );
+    }
+}
+
 // --- Serial Read/Write ---
 
 async function readLoop() {
     let buffer = "";
-    while (port.readable && keepReading) {
-        try {
+    try {
+        while (port && port.readable && keepReading) {
             const { value, done } = await reader.read();
             if (done) break;
             if (value) {
                 buffer += value;
                 const lines = buffer.split('\n');
                 buffer = lines.pop(); // keep incomplete line
-                
+
                 for (const line of lines) {
                     const cl = line.trim();
-                    if (cl) {
-                        logToTerminal(`RX: ${cl}`);
-                        handleIncomingMessage(cl);
+                    if (!cl) continue;
+
+                    if (cl === '[SLAVE:CONNECTED]') {
+                        handleSlaveStatusUpdate(true);
+                        continue;
                     }
+                    if (cl === '[SLAVE:DISCONNECTED]') {
+                        handleSlaveStatusUpdate(false);
+                        continue;
+                    }
+
+                    logToTerminal(`RX: ${cl}`);
+                    handleIncomingMessage(cl);
                 }
             }
-        } catch (error) {
+        }
+    } catch (error) {
+        if (keepReading) {
             logToTerminal(`Read error: ${error.message}`, "error");
-            break;
+        }
+    } finally {
+        if (reader) {
+            try {
+                reader.releaseLock();
+            } catch (e) { }
+            reader = null;
         }
     }
 }
@@ -145,11 +259,11 @@ async function sendCommand(cmd) {
         logToTerminal("Cannot send: Not connected", "error");
         return;
     }
-    
+
     // Add newline for CNC
     const formattedCmd = cmd.trim() + "\n";
     logToTerminal(`TX: ${cmd.trim()}`, "tx");
-    
+
     try {
         await writer.write(formattedCmd);
     } catch (e) {
@@ -172,7 +286,7 @@ function handleIncomingMessage(msg) {
 btnTranslate.addEventListener('click', () => {
     const inputText = textInput.value;
     const inputArchivo = fileInput.files[0];
-    const urlBackend = 'https://the-braille-interpreter.onrender.com//traducir';
+    const urlBackend = 'http://127.0.0.1:5000/traducir';
 
     brailleOutput.value = "Translating...";
     gcodePreview.value = "Generating G-Code...";
@@ -199,17 +313,17 @@ async function hacerPeticion(url, opciones) {
     try {
         const respuesta = await fetch(url, opciones);
         const datos = await respuesta.json();
-        
+
         brailleOutput.value = datos.braille;
         gcodePreview.value = datos.gcode;
-        
+
         // Prepare job
         gcodeLines = datos.gcode.split('\n').filter(line => line.trim().length > 0);
         if (gcodeLines.length > 0) {
             btnStartJob.disabled = false;
             logToTerminal(`Generated ${gcodeLines.length} lines of G-code`);
         }
-        
+
     } catch (error) {
         brailleOutput.value = "Error connecting to server.";
         gcodePreview.value = "";
@@ -223,7 +337,7 @@ btnStartJob.addEventListener('click', () => {
         alert("Please connect to the machine first!");
         return;
     }
-    
+
     if (!isJobRunning) {
         startJob();
     } else {
@@ -235,10 +349,10 @@ function startJob() {
     isJobRunning = true;
     currentLineIdx = 0;
     isWaitingForOk = false;
-    
+
     btnStartJob.textContent = 'Stop Job';
     btnStartJob.style.backgroundColor = 'var(--danger)';
-    
+
     jobStatus.textContent = 'Running...';
     sendNextGcodeLine();
 }
@@ -246,16 +360,16 @@ function startJob() {
 function stopJob() {
     isJobRunning = false;
     isWaitingForOk = false;
-    
+
     btnStartJob.textContent = 'Start Job';
     btnStartJob.style.backgroundColor = '';
-    
+
     jobStatus.textContent = 'Stopped';
 }
 
 function sendNextGcodeLine() {
     if (!isJobRunning) return;
-    
+
     if (currentLineIdx >= gcodeLines.length) {
         jobStatus.textContent = 'Job Complete!';
         isJobRunning = false;
@@ -264,20 +378,20 @@ function sendNextGcodeLine() {
         jobProgress.style.width = '100%';
         return;
     }
-    
+
     // Update progress
     const progress = (currentLineIdx / gcodeLines.length) * 100;
     jobProgress.style.width = `${progress}%`;
-    
+
     const line = gcodeLines[currentLineIdx].trim();
-    
+
     // Skip empty lines or comments
     if (line.length === 0 || line.startsWith(';')) {
         currentLineIdx++;
         setTimeout(sendNextGcodeLine, 10); // Small delay to avoid stack overflow
         return;
     }
-    
+
     isWaitingForOk = true;
     sendCommand(line);
     currentLineIdx++;
@@ -318,7 +432,7 @@ btnTestSolenoid.addEventListener('click', () => {
     sendCommand("G1 Z-0.6 F150");
     setTimeout(() => {
         sendCommand("G0 Z2.0");
-    }, 150); 
+    }, 150);
 });
 
 btnSendCmd.addEventListener('click', () => {
@@ -340,12 +454,13 @@ cmdInput.addEventListener('keypress', (e) => {
 function logToTerminal(text, type = "normal") {
     const div = document.createElement('div');
     div.textContent = text;
-    
+
     if (type === "error") div.style.color = "var(--danger)";
     if (type === "success") div.style.color = "var(--success)";
     if (type === "warning") div.style.color = "orange";
     if (type === "tx") div.style.color = "#93c5fd"; // light blue for TX
-    
+
     terminalOutput.appendChild(div);
     terminalOutput.scrollTop = terminalOutput.scrollHeight;
 }
+

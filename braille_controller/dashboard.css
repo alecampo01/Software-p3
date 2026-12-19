@@ -92,13 +92,37 @@ body {
     grid-column: span 4;
 }
 
+.connection-status-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    margin-bottom: 1.5rem;
+}
+
 .connection-status {
     display: flex;
     align-items: center;
-    margin-bottom: 1.5rem;
-    padding: 1rem;
+    padding: 0.85rem 1rem;
     background: rgba(0, 0, 0, 0.2);
     border-radius: 0.5rem;
+}
+
+.status-info {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+}
+
+.status-label {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.status-value {
+    font-size: 0.95rem;
+    font-weight: 600;
 }
 
 .indicator {
@@ -106,9 +130,11 @@ body {
     height: 12px;
     border-radius: 50%;
     margin-right: 0.75rem;
+    flex-shrink: 0;
 }
 
 .indicator.disconnected { background: var(--danger); box-shadow: 0 0 8px var(--danger); }
+.indicator.checking { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; }
 .indicator.connected { background: var(--success); box-shadow: 0 0 8px var(--success); }
 
 button {

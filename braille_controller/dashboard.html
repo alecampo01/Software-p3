@@ -40,9 +40,21 @@
             <!-- Connection Panel -->
             <section class="panel connection-panel">
                 <h2>Connection</h2>
-                <div class="connection-status">
-                    <span id="statusIndicator" class="indicator disconnected"></span>
-                    <span id="statusText">Disconnected</span>
+                <div class="connection-status-list">
+                    <div class="connection-status">
+                        <span id="statusIndicator" class="indicator disconnected"></span>
+                        <div class="status-info">
+                            <span class="status-label">Master ESP32 (USB)</span>
+                            <span id="statusText" class="status-value">Disconnected</span>
+                        </div>
+                    </div>
+                    <div class="connection-status">
+                        <span id="slaveStatusIndicator" class="indicator disconnected"></span>
+                        <div class="status-info">
+                            <span class="status-label">Slave ESP32 (ESP-NOW)</span>
+                            <span id="slaveStatusText" class="status-value">Disconnected</span>
+                        </div>
+                    </div>
                 </div>
                 <button id="btnConnect" class="btn-primary">Connect to Machine</button>
             </section>
