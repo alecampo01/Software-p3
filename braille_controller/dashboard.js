@@ -9,6 +9,7 @@ let readLoopPromise;
 let keepReading = true;
 let isConnected = false;
 let isSlaveConnected = null; // null = unknown/checking, true = connected, false = disconnected
+let hasPaper = false;
 let isDisconnecting = false;
 
 // Job state
@@ -23,6 +24,8 @@ const statusIndicator = document.getElementById('statusIndicator');
 const statusText = document.getElementById('statusText');
 const slaveStatusIndicator = document.getElementById('slaveStatusIndicator');
 const slaveStatusText = document.getElementById('slaveStatusText');
+const paperStatusIndicator = document.getElementById('paperStatusIndicator');
+const paperStatusText = document.getElementById('paperStatusText');
 const btnStartJob = document.getElementById('btnStartJob');
 const gcodePreview = document.getElementById('gcodePreview');
 
@@ -89,6 +92,8 @@ async function connect() {
         updateConnectionUI(true);
         isSlaveConnected = null;
         updateSlaveConnectionUI('checking');
+        hasPaper = false;
+        updatePaperUI(false);
         logToTerminal("Connected to Master ESP32", "success");
 
         keepReading = true;
@@ -162,9 +167,11 @@ async function disconnect() {
         outputStream = null;
         isConnected = false;
         isSlaveConnected = null;
+        hasPaper = false;
         isDisconnecting = false;
         updateConnectionUI(false);
         updateSlaveConnectionUI('disconnected');
+        updatePaperUI(false);
         logToTerminal("Disconnected", "warning");
     }
 }
@@ -209,6 +216,27 @@ function handleSlaveStatusUpdate(connected) {
     }
 }
 
+function updatePaperUI(present) {
+    if (present) {
+        paperStatusIndicator.className = 'indicator connected';
+        paperStatusText.textContent = 'Paper Detected';
+    } else {
+        paperStatusIndicator.className = 'indicator disconnected';
+        paperStatusText.textContent = 'No Paper';
+    }
+}
+
+function handlePaperStatusUpdate(present) {
+    if (hasPaper !== present) {
+        hasPaper = present;
+        updatePaperUI(present);
+        logToTerminal(
+            present ? "Paper Sensor: Paper Detected" : "Paper Sensor: No Paper",
+            present ? "success" : "warning"
+        );
+    }
+}
+
 // --- Serial Read/Write ---
 
 async function readLoop() {
@@ -232,6 +260,18 @@ async function readLoop() {
                     }
                     if (cl === '[SLAVE:DISCONNECTED]') {
                         handleSlaveStatusUpdate(false);
+                        continue;
+                    }
+                    if (cl === '[PAPER:YES]') {
+                        handlePaperStatusUpdate(true);
+                        continue;
+                    }
+                    if (cl === '[PAPER:NO]') {
+                        handlePaperStatusUpdate(false);
+                        continue;
+                    }
+                    if (cl === '[HOME:DONE]') {
+                        logToTerminal("Homing complete (IO16)", "success");
                         continue;
                     }
 
@@ -283,10 +323,32 @@ function handleIncomingMessage(msg) {
 
 // --- Translator Logic ---
 
+// Auto-wrap text at 28 characters per line while typing
+textInput.addEventListener('input', () => {
+    const maxChars = 28;
+    const cursorPos = textInput.selectionStart;
+    const lines = textInput.value.split('\n');
+    let modified = false;
+
+    const wrappedLines = lines.map(line => {
+        if (line.length > maxChars) {
+            modified = true;
+            return line.match(new RegExp(`.{1,${maxChars}}`, 'g')).join('\n');
+        }
+        return line;
+    });
+
+    if (modified) {
+        textInput.value = wrappedLines.join('\n');
+        textInput.selectionStart = textInput.selectionEnd = cursorPos + 1;
+    }
+});
+
 btnTranslate.addEventListener('click', () => {
     const inputText = textInput.value;
     const inputArchivo = fileInput.files[0];
-    const urlBackend = 'http://127.0.0.1:5000/traducir';
+    //const urlBackend = 'http://127.0.0.1:5000/traducir';
+    const urlBackend = '/traducir';
 
     brailleOutput.value = "Translating...";
     gcodePreview.value = "Generating G-Code...";
@@ -335,6 +397,10 @@ async function hacerPeticion(url, opciones) {
 btnStartJob.addEventListener('click', () => {
     if (!isConnected) {
         alert("Please connect to the machine first!");
+        return;
+    }
+    if (!isJobRunning && !hasPaper) {
+        alert("No paper detected! Please load a sheet before starting.");
         return;
     }
 
